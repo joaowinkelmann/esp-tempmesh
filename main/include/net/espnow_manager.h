@@ -53,6 +53,9 @@ esp_err_t espnow_manager_config_role(bool is_controller);
 /* Send data to a specific MAC address. */
 esp_err_t espnow_manager_send_to_mac(const uint8_t *mac, const void *data, size_t len);
 
+/* Send data with fragmentation support. This will become the new primary send function. */
+esp_err_t espnow_manager_send(const uint8_t *target_mac, const uint8_t *data, size_t len);
+
 /* Broadcast send. */
 esp_err_t espnow_manager_send_broadcast(const void *data, size_t len);
 

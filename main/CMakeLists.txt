@@ -10,6 +10,7 @@ idf_component_register(
         "src/net/captive_dns.c"
         "src/net/wifi_manager.c"
         "src/net/espnow_manager.c"
+        "src/net/mesh_manager.c"
         "src/indicator/led_indicator.c"
         "src/roles/role_manager.c"
         "src/roles/worker_role.c"

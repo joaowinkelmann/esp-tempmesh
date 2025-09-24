@@ -10,12 +10,42 @@
 #include "freertos/queue.h"
 #include "esp_timer.h"
 #include "esp_mac.h"
+#include "esp_random.h"
 #include "security/pmk.h"
+#include "net/mesh_manager.h" // For packet types
 
 #define ESPNOW_QUEUE_SIZE   16
 #define ESPNOW_MAX_DELAY    pdMS_TO_TICKS(500)
 #define ESPNOW_TASK_STACK   4096
 #define ESPNOW_TASK_PRIO    4
+
+// --- NEW: Fragmentation definitions ---
+#define FRAG_HEADER_SIZE 6 // type(1) + id(2) + index(1) + total(1) + original_size(1) -> simplified
+#define MAX_PAYLOAD_PER_FRAG (ESP_NOW_MAX_DATA_LEN - FRAG_HEADER_SIZE)
+#define MAX_FRAG_SESSIONS 4
+#define FRAG_SESSION_TIMEOUT_MS 5000
+
+typedef struct {
+    uint8_t type;
+    uint16_t id;
+    uint8_t index;
+    uint8_t total;
+    uint16_t original_size;
+} __attribute__((packed)) frag_header_t;
+
+typedef struct {
+    bool active;
+    uint16_t id;
+    uint8_t sender_mac[6];
+    uint16_t total_size;
+    uint8_t total_frags;
+    uint8_t received_mask; // Bitmask for up to 8 fragments
+    uint8_t *buffer;
+    int64_t last_seen_ms;
+} frag_session_t;
+
+static frag_session_t s_frag_sessions[MAX_FRAG_SESSIONS];
+// --- End of Fragmentation definitions ---
 
 static const char *TAG_EN = "ESPNOW_MGR";
 
@@ -155,6 +185,70 @@ static void internal_recv_cb(const esp_now_recv_info_t *info, const uint8_t *dat
     if (s_espnow_queue == NULL || info == NULL || data == NULL || len <= 0) {
         return;
     }
+
+    // --- NEW: Check for fragmented packet ---
+    if (len > FRAG_HEADER_SIZE && data[0] == MESH_PACKET_TYPE_FRAGMENT) {
+        const frag_header_t* header = (const frag_header_t*)data;
+        
+        // Find or create a session
+        int session_idx = -1;
+        int free_idx = -1;
+        for (int i = 0; i < MAX_FRAG_SESSIONS; i++) {
+            if (s_frag_sessions[i].active && s_frag_sessions[i].id == header->id && memcmp(s_frag_sessions[i].sender_mac, info->src_addr, 6) == 0) {
+                session_idx = i;
+                break;
+            }
+            if (!s_frag_sessions[i].active && free_idx == -1) {
+                free_idx = i;
+            }
+        }
+
+        if (session_idx == -1 && free_idx != -1) {
+            session_idx = free_idx;
+            frag_session_t* s = &s_frag_sessions[session_idx];
+            s->active = true;
+            s->id = header->id;
+            memcpy(s->sender_mac, info->src_addr, 6);
+            s->total_size = header->original_size;
+            s->total_frags = header->total;
+            s->received_mask = 0;
+            s->buffer = malloc(s->total_size);
+            if (!s->buffer) {
+                s->active = false;
+                ESP_LOGE(TAG_EN, "Failed to allocate buffer for reassembly");
+                return;
+            }
+            ESP_LOGI(TAG_EN, "New frag session from " MACSTR ", id=%u, size=%u", MAC2STR(s->sender_mac), s->id, s->total_size);
+        }
+
+        if (session_idx != -1) {
+            frag_session_t* s = &s_frag_sessions[session_idx];
+            s->last_seen_ms = esp_timer_get_time() / 1000;
+            
+            size_t offset = header->index * MAX_PAYLOAD_PER_FRAG;
+            size_t chunk_len = len - FRAG_HEADER_SIZE;
+
+            if (offset + chunk_len <= s->total_size) {
+                memcpy(s->buffer + offset, data + FRAG_HEADER_SIZE, chunk_len);
+                s->received_mask |= (1 << header->index);
+            }
+
+            // Check if all fragments are received
+            uint8_t all_received_mask = (1 << s->total_frags) - 1;
+            if (s->received_mask == all_received_mask) {
+                ESP_LOGI(TAG_EN, "Reassembled packet from " MACSTR " (%u bytes)", MAC2STR(s->sender_mac), s->total_size);
+                // Queue the reassembled packet
+                // We pass the ownership of s->buffer to the queue
+                internal_recv_cb(info, s->buffer, s->total_size);
+                free(s->buffer);
+                s->active = false; // Session complete
+                return; // IMPORTANT: return to avoid queuing the fragment itself
+            }
+        }
+        // Do not queue individual fragments, just return
+        return;
+    }
+
 
     espnow_mgr_event_t evt;
     evt.id = ESPNOW_MGR_RECV_CB;
@@ -482,7 +576,8 @@ static void espnow_manager_task(void *pvParameter) {
     ESP_LOGI(TAG_EN, "ESP-NOW manager task started.");
 
     for (;;) {
-        if (xQueueReceive(s_espnow_queue, &evt, portMAX_DELAY) == pdTRUE) {
+        // --- NEW: Add periodic cleanup of stale fragmentation sessions ---
+        if (xQueueReceive(s_espnow_queue, &evt, pdMS_TO_TICKS(1000)) == pdTRUE) {
             switch (evt.id) {
                 case ESPNOW_MGR_SEND_CB: {
                     if (s_send_cb) {
@@ -505,6 +600,16 @@ static void espnow_manager_task(void *pvParameter) {
                     ESP_LOGW(TAG_EN, "Unknown event type: %d", evt.id);
                     break;
             }
+        } else {
+            // Queue was empty, do maintenance
+            int64_t now_ms = esp_timer_get_time() / 1000;
+            for (int i = 0; i < MAX_FRAG_SESSIONS; i++) {
+                if (s_frag_sessions[i].active && (now_ms - s_frag_sessions[i].last_seen_ms > FRAG_SESSION_TIMEOUT_MS)) {
+                    ESP_LOGW(TAG_EN, "Frag session from " MACSTR " timed out.", MAC2STR(s_frag_sessions[i].sender_mac));
+                    free(s_frag_sessions[i].buffer);
+                    s_frag_sessions[i].active = false;
+                }
+            }
         }
     }
 }
@@ -512,10 +617,42 @@ static void espnow_manager_task(void *pvParameter) {
 /* Send data to a specific MAC address. */
 esp_err_t espnow_manager_send_to_mac(const uint8_t *mac, const void *data, size_t len) {
     if (!s_inited || !mac || !data || len == 0) return ESP_ERR_INVALID_STATE;
+
+    // --- NEW: Fragmentation Logic ---
     if (len > ESP_NOW_MAX_DATA_LEN) {
-        ESP_LOGW(TAG_EN, "Truncating payload %u -> %d bytes", (unsigned)len, ESP_NOW_MAX_DATA_LEN);
-        len = ESP_NOW_MAX_DATA_LEN;
+        ESP_LOGI(TAG_EN, "Payload too large (%d bytes), fragmenting...", len);
+        uint16_t frag_id = esp_random() & 0xFFFF;
+        uint8_t total_frags = (len + MAX_PAYLOAD_PER_FRAG - 1) / MAX_PAYLOAD_PER_FRAG;
+        if (total_frags > 8) { // Our bitmask only supports 8 frags
+            ESP_LOGE(TAG_EN, "Cannot send, payload too large for fragmentation (max 8 frags).");
+            return ESP_ERR_INVALID_ARG;
+        }
+
+        for (uint8_t i = 0; i < total_frags; i++) {
+            uint8_t frag_buf[ESP_NOW_MAX_DATA_LEN];
+            frag_header_t* header = (frag_header_t*)frag_buf;
+            header->type = MESH_PACKET_TYPE_FRAGMENT;
+            header->id = frag_id;
+            header->index = i;
+            header->total = total_frags;
+            header->original_size = len;
+
+            size_t offset = i * MAX_PAYLOAD_PER_FRAG;
+            size_t chunk_len = (i == total_frags - 1) ? (len - offset) : MAX_PAYLOAD_PER_FRAG;
+            
+            memcpy(frag_buf + FRAG_HEADER_SIZE, (uint8_t*)data + offset, chunk_len);
+
+            esp_err_t err = espnow_manager_send_to_mac(mac, frag_buf, chunk_len + FRAG_HEADER_SIZE);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG_EN, "Failed to send fragment %d/%d", i + 1, total_frags);
+                return err;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20)); // Small delay between frags
+        }
+        ESP_LOGI(TAG_EN, "All %d fragments sent successfully.", total_frags);
+        return ESP_OK;
     }
+
 
     // Ensure peer exists before sending
     if (!esp_now_is_peer_exist(mac)) {

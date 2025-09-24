@@ -15,6 +15,7 @@
 #include "esp_wifi.h"
 #include "esp_mac.h"
 #include "cJSON.h"
+#include "net/mesh_manager.h" // <-- Add mesh manager header
 
 #define CONTROLLER_MAIN_STACK   8192   // Increase from 4096 (TLS & JSON need >6K)
 #define CONTROLLER_MAIN_PRIO    5
@@ -42,10 +43,17 @@ extern bool send_batched_data(void);
 /* Local helpers (duplicated from worker for now; later unify) */
 static void ensure_time(void) {
     if (time_is_set) return;
-    ESP_LOGI(TAG_CR, "Syncing SNTP time (controller)...");
-    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
-    esp_sntp_setservername(0, "pool.ntp.org");
-    esp_sntp_init();
+
+    // --- FIX: Check if SNTP is already running before initializing ---
+    if (esp_sntp_enabled()) {
+        ESP_LOGI(TAG_CR, "SNTP already running, waiting for sync...");
+    } else {
+        ESP_LOGI(TAG_CR, "Syncing SNTP time (controller)...");
+        esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+        esp_sntp_setservername(0, "pool.ntp.org");
+        esp_sntp_init();
+    }
+
     int retry = 0;
     while (esp_sntp_get_sync_status() == SNTP_SYNC_STATUS_RESET && ++retry < 15) {
         vTaskDelay(pdMS_TO_TICKS(2000));
@@ -92,6 +100,10 @@ static void free_worker_batches(void) {
 
 static void stash_worker_batch(const char *json, int len) {
     if (!json || len<=0) return;
+
+    // --- ADDED LOG ---
+    ESP_LOGI(TAG_CR, "Stashing worker batch payload (len=%d): %.*s", len, len, json);
+
     if (s_worker_batch_count == MAX_WORKER_BATCHES) {
         free(s_worker_batches[0]);
         memmove(&s_worker_batches[0], &s_worker_batches[1],
@@ -154,9 +166,37 @@ static char *merge_local_and_worker_batches(char *local_json) {
 
 /* Periodic controller loop (always-on, no deep sleep) */
 static void controller_main_task(void *arg) {
+    time_t last_mesh_broadcast_time = 0;
+
     ESP_LOGI(TAG_CR, "Controller loop started (interval=%d s, batch=%d, debug=%d, stack=%d)",
              device_wakeUpInterval, device_readingsPerBatch, s_debug, CONTROLLER_MAIN_STACK);
     for (;;) {
+        time_t now;
+        time(&now);
+
+        // --- NEW: Periodically broadcast mesh sync and routing info ---
+        if (time_is_set && (now - last_mesh_broadcast_time > 30)) {
+            // 1. Broadcast Route Advertisement
+            mesh_packet_header_t route_adv = {
+                .type = MESH_PACKET_TYPE_ROUTE_ADV,
+                .hops = 0 // We are the controller, 0 hops away
+            };
+            esp_wifi_get_mac(WIFI_IF_STA, route_adv.original_sender_mac);
+            espnow_manager_send_broadcast((const uint8_t*)&route_adv, sizeof(route_adv));
+            ESP_LOGI(TAG_CR, "Broadcasted mesh route advertisement.");
+            vTaskDelay(pdMS_TO_TICKS(50)); // Small delay
+
+            // 2. Broadcast Time Sync
+            uint8_t time_payload[1 + sizeof(time_t)];
+            time_payload[0] = MESH_PACKET_TYPE_TIME_SYNC;
+            memcpy(&time_payload[1], &now, sizeof(time_t));
+            espnow_manager_send_broadcast(time_payload, sizeof(time_payload));
+            ESP_LOGI(TAG_CR, "Broadcasted mesh time sync.");
+
+            last_mesh_broadcast_time = now;
+        }
+
+
         // Check for and process worker batches frequently
         if (s_worker_batch_count > 0) {
             ESP_LOGI(TAG_CR, "Preparing combined batch (local=%d worker_batches=%d)", batch_store_count(), s_worker_batch_count);
@@ -219,8 +259,38 @@ static void controller_send_cb(const uint8_t *mac_addr, esp_now_send_status_t st
 }
 
 static void controller_recv_cb(const espnow_mgr_event_recv_cb_t *recv_info) {
-    ESP_LOGI(TAG_CR, "EVENT: ESPNOW RX %dB from " MACSTR " on if %d",
-             recv_info->data_len, MAC2STR(recv_info->mac_addr), recv_info->ifidx);
+    // --- REFACTORED: Handle different packet types ---
+
+    // Check if it's a mesh packet with a header
+    if (recv_info->data_len >= sizeof(mesh_packet_header_t)) {
+        const mesh_packet_header_t* header = (const mesh_packet_header_t*)recv_info->data;
+
+        if (header->type == MESH_PACKET_TYPE_DATA_RELAY) {
+            ESP_LOGI(TAG_CR, "Received RELAYED data from " MACSTR " (original sender) via " MACSTR " (last hop)",
+                     MAC2STR(header->original_sender_mac), MAC2STR(recv_info->mac_addr));
+
+            const char* payload = (const char*)recv_info->data + sizeof(mesh_packet_header_t);
+            int payload_len = recv_info->data_len - sizeof(mesh_packet_header_t);
+            stash_worker_batch(payload, payload_len);
+
+            // Send an ACK back to the relaying node, for it to forward to the original sender
+            mesh_packet_header_t ack_header = {
+                .type = MESH_PACKET_TYPE_ACK_RELAY,
+                .hops = 1, // We are 1 hop away from the node that sent this to us
+            };
+            memcpy(ack_header.original_sender_mac, header->original_sender_mac, 6);
+            
+            esp_err_t err = espnow_manager_send_to_mac(recv_info->mac_addr, (const uint8_t*)&ack_header, sizeof(ack_header));
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG_CR, "Failed to send relayed ACK to " MACSTR, MAC2STR(recv_info->mac_addr));
+            }
+            return; // Done with this packet
+        }
+    }
+
+    // If not a known mesh packet, assume it's a direct data packet from a worker
+    ESP_LOGI(TAG_CR, "EVENT: ESPNOW RX %dB from " MACSTR " (direct)",
+             recv_info->data_len, MAC2STR(recv_info->mac_addr));
 
     // Stash the batch. The main loop will handle posting.
     stash_worker_batch((const char*)recv_info->data, recv_info->data_len);
