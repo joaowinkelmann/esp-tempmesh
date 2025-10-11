@@ -15,7 +15,7 @@
 #include "net/mesh_manager.h" // <-- NEW: Include mesh manager
 #include "storage/batch_store.h" // <-- Ensure batch_store is included
 
-// Forward declare (temporarily reusing code from tempmesh.c until fully moved)
+// Forward declare (temporarily reusing code from sensornest.c until fully moved)
 extern bool send_batched_data(void);
 extern void perform_sensor_reading(void);
 extern void simulate_or_sleep(uint64_t secs);
@@ -35,7 +35,7 @@ extern RTC_DATA_ATTR int device_readingsPerBatch;
 extern RTC_DATA_ATTR int device_wakeUpInterval;
 RTC_DATA_ATTR time_t next_wakeup_time = 0; // <-- NEW: For synchronized sleep
 
-/* Hooks implemented in tempmesh.c we still reuse */
+/* Hooks implemented in sensornest.c we still reuse */
 extern bool send_batched_data(void);          // will be internalized later
 extern void perform_sensor_reading(void);     // same
 extern void simulate_or_sleep(uint64_t secs); // same
